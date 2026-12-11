@@ -1,4 +1,4 @@
-name: jusnity-lab-d221-main
+name: jusnity-lab-d221-solution
 
 services:
   db:
@@ -17,7 +17,7 @@ services:
       timeout: 3s
       retries: 20
 
-  # サイトの外にある業務側の受付・記録保管の代わり（ホストへは公開しない）
+  # サイトの外にある業務側の受付・記録保管の代わり（ホストへは公開しない。読み出し・削除の API なし）
   records:
     image: python:3.12-slim
     command: ["python3", "/srv/records/records.py"]
@@ -37,11 +37,22 @@ services:
     environment:
       DATABASE_URL: postgresql://site_app:site_app_demo_pass@db:5432/lab_site
       RECORDS_URL: http://records:8090
+      MEDIA_DIR: /data/uploads
     depends_on:
       db:
         condition: service_healthy
       records:
         condition: service_healthy
+    # 層3：ルートファイルシステムを読み取り専用にし、書けるのは一時領域と画像の保存先だけにする
+    read_only: true
+    tmpfs:
+      - /tmp
+    volumes:
+      - media_data:/data/uploads
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     networks:
       - frontend
       - backend
@@ -64,3 +75,4 @@ networks:
 
 volumes:
   records_data:
+  media_data:

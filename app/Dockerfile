@@ -7,9 +7,15 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY main.py .
-COPY site ./site
+# 層3：専用の非 root ユーザーで動かす。コードは root 所有で書き換えられず、
+#      アップロードはコードと別の、実行しない領域（/data/uploads）にだけ書ける
+RUN useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin labapp \
+ && mkdir -p /data/uploads \
+ && chown labapp:labapp /data/uploads \
+ && chmod 700 /data/uploads
 
+COPY main.py .
+
+USER 10001
 EXPOSE 8000
-# 構造要因3：root のまま動き、コードと公開ディレクトリ（site/uploads）がアプリから書き換えられる
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
