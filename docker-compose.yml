@@ -53,8 +53,9 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    # 隔離：api は外へ出られない内部ネットワーク（app・backend）にだけつなぐ。ホスト側の公開は gateway だけ
     networks:
-      - frontend
+      - app
       - backend
 
   gateway:
@@ -67,9 +68,15 @@ services:
       - "127.0.0.1:${LAB_PORT:-25060}:8080"
     networks:
       - frontend
+      - app
 
 networks:
+  # ホストの 127.0.0.1 への公開に使う（gateway だけが参加）
   frontend:
+  # gateway → api（外への経路なし）
+  app:
+    internal: true
+  # api → db / records（外への経路なし）
   backend:
     internal: true
 
