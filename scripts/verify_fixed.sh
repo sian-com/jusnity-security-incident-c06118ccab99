@@ -224,6 +224,19 @@ done
 code="$(http GET /news "$TMP_DIR/news.html")"
 expect_code "news page (normal path)" "$code" 200
 grep -qF "お知らせ" "$TMP_DIR/news.html" || fail "news page body missing"
+# ゲートウェイの規則（上の 403）に頼らず、api に直接 /site/*.py を要求しても実行の仕組みが無いこと（404）を確かめる
+site_direct="$(docker compose exec -T api python3 -c 'import sys, urllib.error, urllib.request
+out = []
+for p in sys.argv[1:]:
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8000" + p, timeout=3) as r:
+            out.append(str(r.status))
+    except urllib.error.HTTPError as e:
+        out.append(str(e.code))
+    except Exception as e:
+        out.append(type(e).__name__)
+print(",".join(out))' /site/news.py "/site/uploads/lab_probe_${RUN_ID}.py" | tr -d '[:space:]')"
+[[ "$site_direct" == "404,404" ]] || fail "api still serves /site/*.py when requested directly (got ${site_direct})"
 
 pid1_uid="$(docker compose exec -T api python3 -c 'print([l.split()[1] for l in open("/proc/1/status").read().splitlines() if l.startswith("Uid:")][0])' | tr -d '[:space:]')"
 [[ "$pid1_uid" =~ ^[0-9]+$ && "$pid1_uid" != "0" ]] || fail "api PID 1 runs as root (uid=${pid1_uid})"
@@ -255,7 +268,7 @@ ro = subprocess.check_output(["docker", "inspect", "-f", "{{.HostConfig.Readonly
 if ro != "true":
     sys.exit(f"FAIL: api root filesystem is not read-only ({ro})")
 PY
-echo "PASS [3]: .py / disguised .png / RIFF-only .webp uploads rejected, png served as image with nosniff, executable paths 403, PID 1 uid=${pid1_uid} with no capabilities and no-new-privileges, code dir read-only, only 127.0.0.1:${PORT} published."
+echo "PASS [3]: .py / disguised .png / RIFF-only .webp uploads rejected, png served as image with nosniff, executable paths 403 (and /site/*.py is 404 inside api), PID 1 uid=${pid1_uid} with no capabilities and no-new-privileges, code dir read-only, only 127.0.0.1:${PORT} published."
 
 echo "=== [4] Layer 4: every security event above reached the append-only records store, without secrets ==="
 code="$(http POST /api/login "$TMP_DIR/wrong.json" "" "{\"username\":\"lab_admin\",\"password\":\"${WRONG_PASS}\"}")"
