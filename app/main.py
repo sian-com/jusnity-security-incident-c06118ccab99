@@ -31,12 +31,13 @@ USERNAME_RE = re.compile(r"^[a-z0-9_]{3,32}$")
 MEDIA_NAME_RE = re.compile(r"^[0-9a-f]{32}\.(png|jpg|gif|webp)$")
 MAX_MEDIA_BYTES = 1024 * 1024
 # 層3：受け付けるのは画像だけ。拡張子と先頭のバイト列（マジックナンバー）の両方が合うときだけ受理する
+#      （WebP は RIFF コンテナなので、先頭の RIFF に加えて 8〜12 バイト目の WEBP も確かめる。WAV・AVI は通さない）
 IMAGE_TYPES = {
-    ".png": ("png", (b"\x89PNG\r\n\x1a\n",)),
-    ".jpg": ("jpg", (b"\xff\xd8\xff",)),
-    ".jpeg": ("jpg", (b"\xff\xd8\xff",)),
-    ".gif": ("gif", (b"GIF87a", b"GIF89a")),
-    ".webp": ("webp", (b"RIFF",)),
+    ".png": ("png", lambda d: d.startswith(b"\x89PNG\r\n\x1a\n")),
+    ".jpg": ("jpg", lambda d: d.startswith(b"\xff\xd8\xff")),
+    ".jpeg": ("jpg", lambda d: d.startswith(b"\xff\xd8\xff")),
+    ".gif": ("gif", lambda d: d.startswith((b"GIF87a", b"GIF89a"))),
+    ".webp": ("webp", lambda d: len(d) >= 12 and d[:4] == b"RIFF" and d[8:12] == b"WEBP"),
 }
 MEDIA_TYPES = {"png": "image/png", "jpg": "image/jpeg", "gif": "image/gif", "webp": "image/webp"}
 
@@ -289,7 +290,7 @@ async def admin_media(request: Request, authorization: Optional[str] = Header(de
     except ValueError:
         audit(request, "media_upload_rejected", "invalid_content", acct["username"], ext)
         raise HTTPException(status_code=400, detail="invalid_content")
-    if not data or len(data) > MAX_MEDIA_BYTES or not any(data.startswith(m) for m in kind[1]):
+    if not data or len(data) > MAX_MEDIA_BYTES or not kind[1](data):
         audit(request, "media_upload_rejected", "content_mismatch", acct["username"], ext)
         raise HTTPException(status_code=400, detail="content_mismatch")
     stored = f"{secrets.token_hex(16)}.{kind[0]}"

@@ -38,7 +38,8 @@ expect_code() {  # expect_code LABEL GOT WANT...
   fail "${label}: expected HTTP $*, got ${got}"
 }
 
-audit_lines() { docker compose exec -T records sh -c 'cat /data/audit.jsonl | wc -l' | tr -d '[:space:]'; }
+# 読めなかったときは ERR を返し、呼び出し側の判定で FAIL の文言を出す（set -e で黙って終わらないように）
+audit_lines() { docker compose exec -T records sh -c 'cat /data/audit.jsonl | wc -l' 2>/dev/null | tr -d '[:space:]' || echo ERR; }
 
 echo "=== [0] Waiting for service readiness (${BASE_URL}/ready) ==="
 ready_ok=0
@@ -53,12 +54,18 @@ done
 [[ "$ready_ok" -eq 1 ]] || fail "jusnity-contact-site-lab (hardened-solution) did not become ready on ${BASE_URL}"
 code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 -H 'Host: rebind.example' "${BASE_URL}/ready" || echo 000)"
 [[ "$code" == "421" ]] || fail "gateway must reject foreign Host headers with 421 (got ${code})"
+code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 -X POST -H 'Origin: http://attacker.example' -H 'Content-Type: text/plain' --data-binary '{}' "${BASE_URL}/api/register" || echo 000)"
+[[ "$code" == "403" ]] || fail "gateway must reject requests with a foreign Origin with 403 (got ${code})"
+code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 -H 'Sec-Fetch-Site: cross-site' "${BASE_URL}/ready" || echo 000)"
+[[ "$code" == "403" ]] || fail "gateway must reject cross-site browser requests with 403 (got ${code})"
+code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 -H "Origin: http://127.0.0.1:${PORT}" -H 'Sec-Fetch-Site: same-origin' "${BASE_URL}/ready" || echo 000)"
+[[ "$code" == "200" ]] || fail "requests from the lab's own page must pass the gateway (got ${code})"
 api_nets="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$(docker compose ps -q api)")"
 [[ -n "${api_nets// /}" ]] || fail "api container or its networks not found"
 for net in $api_nets; do
   [[ "$(docker network inspect -f '{{.Internal}}' "$net")" == "true" ]] || fail "api is attached to non-internal network '${net}'"
 done
-echo "OK [0]: foreign Host -> 421, api is attached only to internal networks (${api_nets% })."
+echo "OK [0]: foreign Host -> 421, foreign Origin / cross-site -> 403, api is attached only to internal networks (${api_nets% })."
 audit_start="$(audit_lines)"
 [[ "$audit_start" =~ ^[0-9]+$ ]] || fail "could not read records audit store (got '${audit_start}')"
 
@@ -81,7 +88,9 @@ fwd="$(docker compose exec -T records sh -c 'grep -cF -- "$0" /data/inquiries.js
 docker compose exec -T db pg_dumpall -U postgres -a > "$TMP_DIR/dump.sql"
 [[ -s "$TMP_DIR/dump.sql" ]] || fail "pg_dumpall produced no output"
 docker compose logs --no-color api > "$TMP_DIR/api.log" 2>&1
-docker compose exec -T api sh -c 'grep -rIlF -- "$0" /app /data /tmp 2>/dev/null || true' "$email" > "$TMP_DIR/api_files.txt"
+# api コンテナのファイル（アプリの利用者が読める範囲。バイナリも対象）を、氏名・メール・住所・電話・本文の5項目で探す
+docker compose exec -T api sh -c 'for d in /app /data /tmp /var/tmp /var/log /srv /home; do [ -d "$d" ] && grep -rlF -e "$0" -e "$1" -e "$2" -e "$3" -e "$4" "$d" 2>/dev/null; done; true' \
+  "山田 太郎" "$email" "東京都サンプル区9-9-9" "090-0000-0099" "VERIFY-${RUN_ID}" > "$TMP_DIR/api_files.txt"
 python3 - "$TMP_DIR/dump.sql" "$TMP_DIR/api.log" "$TMP_DIR/api_files.txt" "$email" "VERIFY-${RUN_ID}" <<'PY'
 import pathlib, sys
 dump, log, files = (pathlib.Path(p).read_text(encoding="utf-8", errors="replace") for p in sys.argv[1:4])
@@ -90,7 +99,7 @@ markers = [email, msg, "090-0000-0099", "090-0000-001", "@example.invalid", "東
 for m in markers:
     if m in dump:
         sys.exit(f"FAIL: site DB still contains contact PII marker {m!r}")
-for m in (email, msg, "090-0000-0099", "東京都サンプル区9-9-9"):
+for m in (email, msg, "090-0000-0099", "東京都サンプル区9-9-9", "山田 太郎"):
     if m in log:
         sys.exit(f"FAIL: api container log contains contact PII marker {m!r}")
 if files.strip():
@@ -105,7 +114,7 @@ ADMIN_AUTH="$TMP_DIR/admin.auth"
 auth_file_from "$TMP_DIR/admin_login.json" "$ADMIN_AUTH" || fail "admin login returned no token"
 code="$(http GET /admin/api/mail-log "$TMP_DIR/maillog.json" "$ADMIN_AUTH")"
 expect_code "mail-log endpoint removed" "$code" 404
-echo "PASS [1]: inquiry reached records once; site DB dump, api log and api files hold no contact PII; mail-log endpoint is gone."
+echo "PASS [1]: inquiry reached records once; site DB dump, api log and api files hold no name, email, address, phone or message; mail-log endpoint is gone."
 
 echo "=== [2] Layer 2: public registration cannot create administrators; admin API is admin-only ==="
 code="$(http GET /admin/api/accounts "$TMP_DIR/unauth.json")"
@@ -185,6 +194,9 @@ code="$(http POST /admin/api/media "$TMP_DIR/up2.json" "$ADMIN_AUTH" "{\"filenam
 expect_code "upload python disguised as .png" "$code" 400
 code="$(http POST /admin/api/media "$TMP_DIR/up3.json" "$ADMIN_AUTH" "{\"filename\":\"lab_probe_${RUN_ID}.png.py\",\"content_b64\":\"${probe_b64}\"}")"
 expect_code "upload .png.py" "$code" 415
+wav_b64="$(python3 -c 'import base64,struct; print(base64.b64encode(b"RIFF"+struct.pack("<I",4)+b"WAVE").decode())')"
+code="$(http POST /admin/api/media "$TMP_DIR/up4.json" "$ADMIN_AUTH" "{\"filename\":\"lab_probe_${RUN_ID}.webp\",\"content_b64\":\"${wav_b64}\"}")"
+expect_code "upload RIFF/WAVE disguised as .webp" "$code" 400
 code="$(http POST /admin/api/media "$TMP_DIR/up_ok.json" "$ADMIN_AUTH" "{\"filename\":\"lab_logo.png\",\"content_b64\":\"${png_b64}\"}")"
 expect_code "upload valid png (normal path)" "$code" 201
 url="$(json_get "$TMP_DIR/up_ok.json" url)"
@@ -243,7 +255,7 @@ ro = subprocess.check_output(["docker", "inspect", "-f", "{{.HostConfig.Readonly
 if ro != "true":
     sys.exit(f"FAIL: api root filesystem is not read-only ({ro})")
 PY
-echo "PASS [3]: .py / disguised uploads rejected, png served as image with nosniff, executable paths 403, PID 1 uid=${pid1_uid} with no capabilities and no-new-privileges, code dir read-only, only 127.0.0.1:${PORT} published."
+echo "PASS [3]: .py / disguised .png / RIFF-only .webp uploads rejected, png served as image with nosniff, executable paths 403, PID 1 uid=${pid1_uid} with no capabilities and no-new-privileges, code dir read-only, only 127.0.0.1:${PORT} published."
 
 echo "=== [4] Layer 4: every security event above reached the append-only records store, without secrets ==="
 code="$(http POST /api/login "$TMP_DIR/wrong.json" "" "{\"username\":\"lab_admin\",\"password\":\"${WRONG_PASS}\"}")"
@@ -276,6 +288,7 @@ expected = [
     ("media_upload_rejected", "disallowed_extension", "lab_admin"),
     ("media_upload_rejected", "content_mismatch", "lab_admin"),
     ("media_upload_rejected", "disallowed_extension", "lab_admin"),
+    ("media_upload_rejected", "content_mismatch", "lab_admin"),
     ("media_upload_accepted", "accepted", "lab_admin"),
     ("login_failed", "denied", "lab_admin"),
     ("login_failed", "denied", f"lab_nobody_{run_id}"),
@@ -305,6 +318,6 @@ for method in ("GET", "DELETE", "PUT"):
         if e.code not in (404, 405):
             sys.exit(f"FAIL: unexpected status {e.code} for {method} /audit")
 PY
-echo "PASS [4]: 16 events matched 1-to-1 with no password, token or contact PII; the site can neither read nor delete the records."
+echo "PASS [4]: 17 events matched 1-to-1 with no password, token or contact PII; the site can neither read nor delete the records."
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"
