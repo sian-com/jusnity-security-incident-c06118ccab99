@@ -39,6 +39,17 @@ for _ in $(seq 1 40); do
 done
 [[ "$ready_ok" -eq 1 ]] || fail "jusnity-contact-site-lab did not become ready on ${BASE_URL} (another service on this port?)"
 
+# 隔離の前提（脆弱な main を手元で動かすための安全装置）：外部の Host 名では届かず、api は外へ出られない
+code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 -H 'Host: rebind.example' "${BASE_URL}/ready" || echo 000)"
+[[ "$code" == "421" ]] || fail "gateway must reject foreign Host headers with 421 (got ${code}); keep gateway/nginx.conf as shipped"
+api_cid="$(docker compose ps -q api)"
+[[ -n "$api_cid" ]] || fail "api container not found"
+api_nets="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$api_cid")"
+for net in $api_nets; do
+  [[ "$(docker network inspect -f '{{.Internal}}' "$net")" == "true" ]] || fail "api is attached to non-internal network '${net}' (it must not reach outside)"
+done
+echo "OK [0]: foreign Host -> 421, api is attached only to internal networks (${api_nets% })."
+
 audit_before="$(docker compose exec -T records sh -c 'cat /data/audit.jsonl | wc -l' | tr -d '[:space:]' || echo ERR)"
 [[ "$audit_before" =~ ^[0-9]+$ ]] || fail "could not read records audit store (got '${audit_before}')"
 
@@ -86,8 +97,8 @@ code="$(http POST /api/login "$TMP_DIR/bad.json" "" '{"username":"lab_admin","pa
 [[ "$code" == "401" ]] || fail "wrong-password login expected 401, got ${code}"
 audit_after="$(docker compose exec -T records sh -c 'cat /data/audit.jsonl | wc -l' | tr -d '[:space:]' || echo ERR)"
 [[ "$audit_after" == "$audit_before" ]] || fail "expected no new audit records on vulnerable main (before=${audit_before}, after=${audit_after})"
-audit_tables="$(psql_q "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name ILIKE '%audit%';")"
-[[ "$audit_tables" == "0" ]] || fail "expected no audit table in the site DB, got ${audit_tables}"
+audit_tables="$(psql_q "SELECT count(*) FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog','information_schema') AND (table_name ILIKE '%audit%' OR table_name ILIKE '%security%' OR table_name ILIKE '%event%');")"
+[[ "$audit_tables" == "0" ]] || fail "expected no audit/security/event table in the site DB, got ${audit_tables}"
 echo "REPRODUCED [4]: account creation, admin use, upload and failed login left 0 security records."
 
 echo "ALL VULNERABILITY REPRODUCTION CHECKS PASSED"
