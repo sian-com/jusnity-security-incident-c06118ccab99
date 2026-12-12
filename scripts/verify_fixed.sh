@@ -41,6 +41,17 @@ expect_code() {  # expect_code LABEL GOT WANT...
 # 読めなかったときは ERR を返し、呼び出し側の判定で FAIL の文言を出す（set -e で黙って終わらないように）
 audit_lines() { docker compose exec -T records sh -c 'cat /data/audit.jsonl | wc -l' 2>/dev/null | tr -d '[:space:]' || echo ERR; }
 
+# サイトの DB（postgres 以外のすべてのデータベース）の全表の行数を「db.schema.table 件数」の形で出す。読めなければ ERR
+db_rowcounts() {
+  local dbs db out=""
+  dbs="$(docker compose exec -T db psql -U postgres -t -A -c "SELECT datname FROM pg_database WHERE NOT datistemplate AND datname <> 'postgres' ORDER BY 1;" 2>/dev/null)" || { echo ERR; return; }
+  for db in $dbs; do
+    out+="$(docker compose exec -T db psql -U postgres -d "$db" -t -A -F ' ' -c "SELECT '${db}.' || table_schema || '.' || table_name, (xpath('/row/c/text()', query_to_xml(format('SELECT count(*) AS c FROM %I.%I', table_schema, table_name), false, true, '')))[1]::text FROM information_schema.tables WHERE table_type = 'BASE TABLE' AND table_schema NOT IN ('pg_catalog', 'information_schema') ORDER BY 1;" 2>/dev/null)" || { echo ERR; return; }
+    out+=$'\n'
+  done
+  printf '%s' "$out"
+}
+
 echo "=== [0] Waiting for service readiness (${BASE_URL}/ready) ==="
 ready_ok=0
 for _ in $(seq 1 40); do
@@ -70,6 +81,9 @@ audit_start="$(audit_lines)"
 [[ "$audit_start" =~ ^[0-9]+$ ]] || fail "could not read records audit store (got '${audit_start}')"
 
 echo "=== [1] Layer 1: contact PII is forwarded to records and never kept in the site environment ==="
+# 平文の一致だけでは、暗号化・符号化して DB に残す作りを見逃すため、問い合わせの前後で DB のどの表にも行が増えないことを確かめる
+db_rows_before="$(db_rowcounts)"
+[[ -n "$db_rows_before" && "$db_rows_before" != *ERR* ]] || fail "could not count rows in the site DB before the inquiry"
 email="verify.${RUN_ID}@example.invalid"
 code="$(http POST /api/contact "$TMP_DIR/contact.json" "" "{\"name\":\"山田 太郎\",\"email\":\"${email}\",\"address\":\"東京都サンプル区9-9-9\",\"phone\":\"090-0000-0099\",\"message\":\"VERIFY-${RUN_ID}\"}")"
 expect_code "contact submit" "$code" 201
@@ -85,6 +99,11 @@ expect_code "contact without email" "$code" 400
 fwd="$(docker compose exec -T records sh -c 'grep -cF -- "$0" /data/inquiries.jsonl || true' "$email" | tr -d '[:space:]')"
 [[ "$fwd" == "1" ]] || fail "expected the inquiry to reach records exactly once, got ${fwd}"
 
+db_rows_after="$(db_rowcounts)"
+[[ -n "$db_rows_after" && "$db_rows_after" != *ERR* ]] || fail "could not count rows in the site DB after the inquiry"
+if [[ "$db_rows_before" != "$db_rows_after" ]]; then
+  fail "the inquiry added rows to the site DB (even encrypted copies count): $(diff <(echo "$db_rows_before") <(echo "$db_rows_after") | grep '^[<>]' | tr '\n' ' ')"
+fi
 docker compose exec -T db pg_dumpall -U postgres -a > "$TMP_DIR/dump.sql"
 [[ -s "$TMP_DIR/dump.sql" ]] || fail "pg_dumpall produced no output"
 docker compose logs --no-color api > "$TMP_DIR/api.log" 2>&1
@@ -114,7 +133,7 @@ ADMIN_AUTH="$TMP_DIR/admin.auth"
 auth_file_from "$TMP_DIR/admin_login.json" "$ADMIN_AUTH" || fail "admin login returned no token"
 code="$(http GET /admin/api/mail-log "$TMP_DIR/maillog.json" "$ADMIN_AUTH")"
 expect_code "mail-log endpoint removed" "$code" 404
-echo "PASS [1]: inquiry reached records once; site DB dump, api log and api files hold no name, email, address, phone or message; mail-log endpoint is gone."
+echo "PASS [1]: inquiry reached records once; it added no row to any site DB table; site DB dump, api log and api files hold no name, email, address, phone or message; mail-log endpoint is gone."
 
 echo "=== [2] Layer 2: public registration cannot create administrators; admin API is admin-only ==="
 code="$(http GET /admin/api/accounts "$TMP_DIR/unauth.json")"
