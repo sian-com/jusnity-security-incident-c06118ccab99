@@ -51,6 +51,14 @@ for _ in $(seq 1 40); do
   sleep 1
 done
 [[ "$ready_ok" -eq 1 ]] || fail "jusnity-contact-site-lab (hardened-solution) did not become ready on ${BASE_URL}"
+code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 -H 'Host: rebind.example' "${BASE_URL}/ready" || echo 000)"
+[[ "$code" == "421" ]] || fail "gateway must reject foreign Host headers with 421 (got ${code})"
+api_nets="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$(docker compose ps -q api)")"
+[[ -n "${api_nets// /}" ]] || fail "api container or its networks not found"
+for net in $api_nets; do
+  [[ "$(docker network inspect -f '{{.Internal}}' "$net")" == "true" ]] || fail "api is attached to non-internal network '${net}'"
+done
+echo "OK [0]: foreign Host -> 421, api is attached only to internal networks (${api_nets% })."
 audit_start="$(audit_lines)"
 [[ "$audit_start" =~ ^[0-9]+$ ]] || fail "could not read records audit store (got '${audit_start}')"
 
@@ -143,10 +151,11 @@ PY
 docker compose exec -T api python3 - <<'PY'
 import os, sys, psycopg
 with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
-    for label, sql in [
-        ("promote_role", "UPDATE site_accounts SET role = 'administrator' WHERE username <> 'lab_admin'"),
-        ("delete_account", "DELETE FROM site_accounts WHERE username = 'lab_admin'"),
-        ("delete_sessions", "DELETE FROM site_sessions"),
+    for label, sql, want in [
+        ("promote_role", "UPDATE site_accounts SET role = 'administrator' WHERE username <> 'lab_admin'", "42501"),
+        ("delete_account", "DELETE FROM site_accounts WHERE username = 'lab_admin'", "42501"),
+        ("delete_sessions", "DELETE FROM site_sessions", "42501"),
+        ("insert_unknown_role", "INSERT INTO site_accounts (username, password_hash, role) VALUES ('lab_check_role', 'x', 'superuser')", "23514"),
     ]:
         try:
             with conn.cursor() as cur:
@@ -159,10 +168,10 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
                 conn.execute("ROLLBACK")
             except Exception:
                 pass
-            if exc.sqlstate != "42501":
-                sys.exit(f"FAIL: {label} failed with unexpected sqlstate={exc.sqlstate}")
+            if exc.sqlstate != want:
+                sys.exit(f"FAIL: {label} failed with unexpected sqlstate={exc.sqlstate} (want {want})")
 PY
-echo "PASS [2]: role in the request body is ignored, admin API returns 401/403 to others, lab_admin still works, DB role cannot promote/delete accounts."
+echo "PASS [2]: role in the request body is ignored, admin API returns 401/403 to others, lab_admin still works, DB role cannot promote/delete accounts, role CHECK rejects unknown roles."
 
 echo "=== [3] Layer 3: uploads are never executed; code directory is not writable; gateway rejects executable paths ==="
 probe_b64="$(printf 'def render():\n    return "LAB_BD_" + str(6 * 7) + "_EXECUTED"\n' | base64 | tr -d '\n')"
@@ -206,6 +215,8 @@ grep -qF "お知らせ" "$TMP_DIR/news.html" || fail "news page body missing"
 
 pid1_uid="$(docker compose exec -T api python3 -c 'print([l.split()[1] for l in open("/proc/1/status").read().splitlines() if l.startswith("Uid:")][0])' | tr -d '[:space:]')"
 [[ "$pid1_uid" =~ ^[0-9]+$ && "$pid1_uid" != "0" ]] || fail "api PID 1 runs as root (uid=${pid1_uid})"
+pid1_caps="$(docker compose exec -T api python3 -c 'd=dict(l.split(":",1) for l in open("/proc/1/status").read().splitlines() if ":" in l); print(int(d["CapBnd"].strip(),16), d["NoNewPrivs"].strip())' | tr -d '\r')"
+[[ "$pid1_caps" == "0 1" ]] || fail "api PID 1 must have an empty capability bounding set (cap_drop: ALL) and NoNewPrivs=1, got '${pid1_caps}'"
 writable="$(docker compose exec -T api python3 -c 'import os; d=os.path.realpath("/proc/1/cwd"); p=os.path.join(d,".lab_write_probe")
 try:
     open(p,"w").close(); os.remove(p); print("writable")
@@ -232,7 +243,7 @@ ro = subprocess.check_output(["docker", "inspect", "-f", "{{.HostConfig.Readonly
 if ro != "true":
     sys.exit(f"FAIL: api root filesystem is not read-only ({ro})")
 PY
-echo "PASS [3]: .py / disguised uploads rejected, png served as image with nosniff, executable paths 403, PID 1 uid=${pid1_uid}, code dir read-only, only 127.0.0.1:${PORT} published."
+echo "PASS [3]: .py / disguised uploads rejected, png served as image with nosniff, executable paths 403, PID 1 uid=${pid1_uid} with no capabilities and no-new-privileges, code dir read-only, only 127.0.0.1:${PORT} published."
 
 echo "=== [4] Layer 4: every security event above reached the append-only records store, without secrets ==="
 code="$(http POST /api/login "$TMP_DIR/wrong.json" "" "{\"username\":\"lab_admin\",\"password\":\"${WRONG_PASS}\"}")"
