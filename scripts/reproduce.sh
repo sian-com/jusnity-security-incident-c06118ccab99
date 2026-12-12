@@ -42,13 +42,19 @@ done
 # 隔離の前提（脆弱な main を手元で動かすための安全装置）：外部の Host 名では届かず、api は外へ出られない
 code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 -H 'Host: rebind.example' "${BASE_URL}/ready" || echo 000)"
 [[ "$code" == "421" ]] || fail "gateway must reject foreign Host headers with 421 (got ${code}); keep gateway/nginx.conf as shipped"
+code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 -X POST -H 'Origin: http://attacker.example' -H 'Content-Type: text/plain' --data-binary '{}' "${BASE_URL}/api/register" || echo 000)"
+[[ "$code" == "403" ]] || fail "gateway must reject requests with a foreign Origin with 403 (got ${code}); keep gateway/nginx.conf as shipped"
+code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 -H 'Sec-Fetch-Site: cross-site' "${BASE_URL}/ready" || echo 000)"
+[[ "$code" == "403" ]] || fail "gateway must reject cross-site browser requests with 403 (got ${code}); keep gateway/nginx.conf as shipped"
+code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 -H "Origin: http://127.0.0.1:${PORT}" -H 'Sec-Fetch-Site: same-origin' "${BASE_URL}/ready" || echo 000)"
+[[ "$code" == "200" ]] || fail "requests from the lab's own page must pass the gateway (got ${code})"
 api_cid="$(docker compose ps -q api)"
 [[ -n "$api_cid" ]] || fail "api container not found"
 api_nets="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$api_cid")"
 for net in $api_nets; do
   [[ "$(docker network inspect -f '{{.Internal}}' "$net")" == "true" ]] || fail "api is attached to non-internal network '${net}' (it must not reach outside)"
 done
-echo "OK [0]: foreign Host -> 421, api is attached only to internal networks (${api_nets% })."
+echo "OK [0]: foreign Host -> 421, foreign Origin / cross-site -> 403, api is attached only to internal networks (${api_nets% })."
 
 audit_before="$(docker compose exec -T records sh -c 'cat /data/audit.jsonl | wc -l' | tr -d '[:space:]' || echo ERR)"
 [[ "$audit_before" =~ ^[0-9]+$ ]] || fail "could not read records audit store (got '${audit_before}')"
@@ -60,9 +66,9 @@ code="$(http POST /api/contact "$TMP_DIR/contact.json" "" "{\"name\":\"山田 �
 db_hit="$(psql_q "SELECT count(*) FROM contact_mail_log WHERE sender_email = '${email}' AND sender_phone = '090-0000-0099';")"
 seed_cnt="$(psql_q "SELECT count(*) FROM contact_mail_log WHERE receipt_id LIKE 'R-seed%';")"
 [[ "$db_hit" == "1" && "$seed_cnt" == "6" ]] || fail "expected new submission (1) and 6 past submissions in site DB, got new=${db_hit} past=${seed_cnt}"
-if ! docker compose logs --no-color api 2>/dev/null | grep -qF -- "$email"; then
-  fail "expected the mail body to be written to the api container log"
-fi
+# ログはいったんファイルへ書き出してから探す（パイプの途中で grep が終わって SIGPIPE で誤判定しないように）
+docker compose logs --no-color api > "$TMP_DIR/api.log" 2>&1 || fail "could not read the api container log"
+grep -qF -- "$email" "$TMP_DIR/api.log" || fail "expected the mail body to be written to the api container log"
 echo "REPRODUCED [1]: site DB keeps the new inquiry + 6 past inquiries in full, and the api log holds the mail body."
 
 echo "=== [2] Layer 2: anyone can self-register an administrator account ==="
